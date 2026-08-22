@@ -2,13 +2,12 @@
 
 Send a URL and describe what you want — Iney figures out the selectors, extracts the data, and returns a reusable recipe.
 
-No CSS selectors. No DevTools. Just natural language.
+No CSS selectors. No DevTools. Just natural language. Works with or without an API key (anonymous requests count against the IP quota).
 
 ## Quick example
 
 ```bash
 curl -X POST https://api.iney.io/v1/discover \
-  -H "X-API-Key: YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://github.com/trending",
@@ -28,6 +27,19 @@ Response:
       {"name": "codecrafters-io / build-your-own-x", "description": "Master programming..."}
     ]
   },
+  "data_meta": {
+    "items_found": 30,
+    "fields_extracted": ["name", "description"],
+    "confidence": 0.95,
+    "completeness_score": 1.0,
+    "verifier_version": 2,
+    "page_model": {
+      "page_type": "listing",
+      "intent_block_match": true,
+      "dominant_block_count": 30,
+      "model_confidence": 0.91
+    }
+  },
   "recipe": {
     "id": "recipe_abc123",
     "scrape_request": {
@@ -36,19 +48,22 @@ Response:
           "_selector": "article.Box-row[]",
           "_fields": {
             "name": "h2.h3.lh-condensed a.Link",
-            "description": "p.col-9.color-fg-muted.my-1.tmp-pr-4"
+            "description": "p.col-9.color-fg-muted.my-1"
           }
         }
       }
     },
+    "validated": true,
     "cache_hit": false
   },
   "discover_meta": {
-    "phases": {"probe_ms": 576, "llm_ms": 1591, "execute_ms": 3434},
-    "total_ms": 5605,
-    "llm_model": "qwen-3-235b",
+    "phases": {"probe_ms": 576, "llm_ms": 1591, "execute_ms": 34},
+    "total_ms": 2205,
+    "auto_upgraded": false,
+    "llm_model": "gpt-oss-120b",
     "cache_hit": false
-  }
+  },
+  "meta": {"request_id": "req_abc123", "cost_units": 11, "edge": "zrh1"}
 }
 ```
 
@@ -66,14 +81,14 @@ Your request: URL + "what I want"
 Response: data + recipe + page summary
 ```
 
-On repeat requests, the recipe is served from cache — probe and LLM are skipped, only execute runs.
+On repeat requests with the same URL pattern and equivalent intent, the recipe is served from cache — probe and LLM are skipped, only execute runs.
 
 ## Request
 
 ```
 POST /v1/discover
 Content-Type: application/json
-X-API-Key: YOUR_API_KEY
+X-API-Key: YOUR_API_KEY   # optional; anonymous requests use the IP quota
 ```
 
 ```json
@@ -89,8 +104,7 @@ X-API-Key: YOUR_API_KEY
   "options": {
     "summary": true,
     "return_recipe": true,
-    "save_recipe": true,
-    "stealth": false
+    "save_recipe": true
   }
 }
 ```
@@ -106,7 +120,8 @@ X-API-Key: YOUR_API_KEY
 | `options.summary` | No | Include page summary (default: `true`) |
 | `options.return_recipe` | No | Include recipe in response (default: `true`) |
 | `options.save_recipe` | No | Cache recipe for future requests (default: `true`) |
-| `options.stealth` | No | Enable anti-bot stealth mode |
+
+Request body limit: 10 KB.
 
 ## Response
 
@@ -114,27 +129,40 @@ X-API-Key: YOUR_API_KEY
 
 | Field | Description |
 |-------|-------------|
-| `summary` | 2-3 sentence page description (English) |
+| `status` | `"success"` or `"error"` |
+| `summary` | 2-3 sentence page description (English). Omitted when `options.summary=false` |
 | `data` | Extracted data matching your intent |
 | `data_meta.items_found` | Number of items extracted |
+| `data_meta.fields_extracted` | Field names the recipe captured |
 | `data_meta.confidence` | LLM confidence score (0.0-1.0) |
-| `data_meta.completeness_score` | Records extracted ÷ records structurally present, `[0,1]`. `null` when not verifiable. See [Completeness](#completeness--did-the-recipe-get-everything) |
+| `data_meta.completeness_score` | Records extracted ÷ records structurally present, `[0,1]`. Always present; `null` when not verifiable. See [Completeness](#completeness--did-the-recipe-get-everything) |
 | `data_meta.verifier_version` | Algorithm version behind the score — don't compare scores across versions |
 | `data_meta.page_model` | Intent-independent page map (present only when completeness was verified) |
 | `recipe.id` | Recipe ID for reference |
 | `recipe.scrape_request` | Reusable config for `/v1/scrape` |
+| `recipe.validated` | `true` when the recipe extracted at least one item on this run |
 | `recipe.cache_hit` | Whether recipe came from cache |
-| `discover_meta.phases` | Per-phase timing (probe, llm, execute) |
+| `discover_meta.phases` | Per-phase timing (`probe_ms`, `llm_ms`, `execute_ms`) |
 | `discover_meta.total_ms` | Total processing time |
+| `discover_meta.auto_upgraded` | `true` when the HTTP probe was too thin and Iney re-fetched with the browser |
+| `discover_meta.llm_model` | The model that actually served the analysis (omitted on cache hit) |
+| `discover_meta.llm_tokens` | `{input, output}` token counts (when available) |
+| `meta.cost_units` | Units charged for this call |
+
+The `recipe` block is omitted when `options.return_recipe=false`. On errors, `error.partial_recipe` may contain a best-effort scrape config.
 
 ### Errors
 
 | Code | HTTP | Description |
 |------|------|-------------|
-| `DISCOVER_PROBE_BLOCKED` | 422 | Target blocked the request. Try `hints.needs_js=true` |
-| `DISCOVER_NO_STRUCTURE` | 422 | Could not extract data. Try a more specific intent |
-| `DISCOVER_LOW_CONFIDENCE` | 422 | Low confidence in result. Partial recipe included |
+| `DISCOVER_PROBE_BLOCKED` | 422 | Target returned 403/429 to the probe. Try `hints.needs_js=true` |
+| `DISCOVER_PROBE_FAILED` | 502 | Could not fetch the page (network error, empty page, failed browser upgrade) |
+| `DISCOVER_NO_STRUCTURE` | 422 | Selectors matched zero items. Try a more specific intent |
+| `DISCOVER_LOW_CONFIDENCE` | 422 | Low confidence in result. `error.partial_recipe` included when available |
 | `DISCOVER_LLM_TIMEOUT` | 503 | LLM timed out. Retry in a few seconds |
+| `DISCOVER_LLM_ERROR` | 503 | LLM provider error. Retry in a few seconds |
+
+Generic codes also apply: `INVALID_REQUEST` (400, missing `url`/`intent`), `CONCURRENCY_LIMIT`, quota errors on the anonymous path.
 
 ## Completeness — did the recipe get everything?
 
@@ -191,13 +219,19 @@ Here the recipe captured all 5 cards in a sidebar promo — a perfect in-block s
 
 **Rule of thumb:** trust `completeness_score` when `intent_block_match` is `true` (or `null` on a page with no clear dominant block). A high score with `intent_block_match: false` means *complete — but on the wrong block*.
 
+## Recipe caching
+
+- Cache key = normalized URL pattern + normalized intent. ID-like path segments (numbers, UUIDs, long hashes) are generalized to `*`, so `/product/12345` and `/product/67890` share a recipe. The query string is ignored. Intent is lowercased and word-order-insensitive — `"prices and names"` matches `"names and prices"`.
+- Only good recipes are cached: confidence ≥ 0.7 and completeness ≥ 0.9 (when verifiable).
+- No fixed TTL. Recipes are auto-invalidated when they start failing (>50% failed executions over ≥5 runs) or go stale (older than 7 days and unused for 3).
+- On a cache hit, the page is re-fetched with the cached recipe and completeness is re-checked, so drift is visible in `data_meta` even on hits.
+
 ## Reuse the recipe
 
 The `recipe.scrape_request` field is a ready-to-use `/v1/scrape` request body. Use it for subsequent calls without paying for LLM analysis:
 
 ```bash
 curl -X POST https://api.iney.io/v1/scrape \
-  -H "X-API-Key: YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://github.com/trending",
@@ -206,14 +240,14 @@ curl -X POST https://api.iney.io/v1/scrape \
         "_selector": "article.Box-row[]",
         "_fields": {
           "name": "h2.h3.lh-condensed a.Link",
-          "description": "p.col-9.color-fg-muted.my-1.tmp-pr-4"
+          "description": "p.col-9.color-fg-muted.my-1"
         }
       }
     }
   }'
 ```
 
-Cost: 1 unit (vs 12 for discover).
+Cost: 11 units per call (extraction runs in the browser pipeline) — the LLM overhead is gone.
 
 ## Page summary for context
 
@@ -229,15 +263,20 @@ Disable with `"options": {"summary": false}`.
 
 ## Unit costs
 
+Cost = probe + LLM analysis + execute. Probe: 1 (HTTP) or 10 (browser). LLM analysis: +10, charged only when the analysis succeeds. Execute: 0 when run in-memory against the probe snapshot, otherwise 1 (HTTP) or 10 (browser re-fetch).
+
 | Scenario | Cost |
 |----------|------|
-| Cache miss, static site | 12 units |
-| Cache miss, JS site | 30 units |
-| Cache miss, auto-upgrade (HTTP→browser) | 31 units |
-| Cache hit | 1-10 units |
-| Reuse recipe via `/v1/scrape` | 1-10 units |
+| Cache miss, static site | 11 units |
+| Cache miss, JS site (`needs_js`) | 20 units |
+| Cache miss, auto-upgrade (HTTP→browser) | 21–31 units |
+| Cache hit, static recipe | 1 unit |
+| Cache hit, JS recipe | 10 units |
+| Reuse recipe via `/v1/scrape` | 11 units |
 
-## Qarap integration
+Failed discover calls are not charged.
+
+## Agent integration
 
 When a user shares a link in a conversation, use `/v1/discover` to get both data and context:
 
@@ -252,7 +291,7 @@ result = response.json()
 page_context = result.get("summary", "")
 extracted_data = result.get("data", {})
 
-# Feed both to the bot for a rich, informed response
+# Feed both to the model for a rich, informed response
 ```
 
-The summary provides page-level context. The extracted data provides structured facts. Together they give the bot everything it needs to answer intelligently about the linked page.
+The summary provides page-level context. The extracted data provides structured facts. For repeat access to the same page shape, switch to the returned `recipe.scrape_request` via `/v1/scrape` — same data, no LLM cost, deterministic latency.
