@@ -1,256 +1,716 @@
 # Document Pipeline
 
-Turn documents — PDF, DOCX, EPUB, FB2, HTML, Markdown, plain text — into clean, ordered text chunks with provenance metadata. Built for AI agents: async job model, deterministic IDs, content-hash dedup, cursor pagination, machine-readable error codes.
+Turn a document — PDF, EPUB, DOCX, FB2, HTML, plain text — into an addressable
+corpus of text chunks, then optionally run one prompt over every chunk.
 
-**Availability:** gated per tier. Tiers without document processing get `403 DOCUMENTS_REQUIRES_UPGRADE`. All endpoints require an API key (`X-API-Key`); there is no anonymous access.
+Two stages, two independent decisions:
 
-## The flow in one screen
+| Stage | Endpoint | What you get |
+|---|---|---|
+| **Extract** | `POST /v1/documents` | The document parsed, chunked, and readable at `/chunks` |
+| **Process** | `POST /v1/documents/{doc_id}/process` | Your prompt run over every chunk, answers at `/results` |
+
+Extract is useful on its own — most clients use it to feed their own pipeline.
+Process exists so you don't have to move the corpus out to run an LLM over it.
+
+Both are **asynchronous**: you get a `job_id` and poll. Nothing streams.
+
+---
+
+## Authentication
+
+Every endpoint on this page requires an API key and a tier that permits the
+document pipeline.
 
 ```
-1. Submit           POST /v1/documents  (url | inline blob | upload_id)
-                    → 202 {job_id, doc_id?, status: "extracting", credits_reserved}
-                    → 200 {doc_id, credits_used: 0}   ← already extracted (dedup)
-
-2. Poll             GET /v1/jobs/{job_id}
-                    until status ∈ done | partial | failed
-
-3. Read             GET /v1/documents/{doc_id}            — document metadata
-                    GET /v1/documents/{doc_id}/chunks     — paged chunks
+X-API-Key: sk_live_your_key
 ```
 
-No webhooks — polling only. Poll every 1–5 seconds; retries on transient failures happen server-side and are invisible to you (the job just stays `running`).
+A tier without access gets `403 DOCUMENTS_REQUIRES_UPGRADE`. This check runs
+**before** we look at whether the pipeline is even deployed here — an
+unauthorised caller learns nothing about our deployment.
 
-## Submitting a document
+---
 
-`POST /v1/documents` accepts **exactly one** source:
+## 1. Getting a document in
+
+A document arrives one of three ways. Set **exactly one** of `url`, `blob`,
+`upload_id` — zero or two is `400 INVALID_REQUEST`.
+
+| Your situation | Use | Why |
+|---|---|---|
+| The document is at a public URL | `url` | We fetch it. Nothing to upload |
+| You hold the bytes, under 10 MB | `blob` | One request, base64 inside the JSON |
+| You hold the bytes, over 10 MB | `upload_id` | Two-phase; see below |
+
+### 1a. By URL
+
+```bash
+curl -X POST https://api.iney.io/v1/documents \
+  -H "X-API-Key: sk_live_your_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://archive.example.org/book.epub",
+    "options": {"chunk_profile": "processing"}
+  }'
+```
 
 ```json
 {
-  "url": "https://example.com/paper.pdf",
-
-  "blob": {"content_base64": "...", "mime": "application/pdf", "filename": "paper.pdf"},
-
-  "upload_id": "8f14e45f-...",
-
-  "options": {"chunk_profile": "processing", "ocr": "auto"},
-  "metadata": {"title": "...", "author": "...", "pub_date": "2021-06-01",
-               "source_type": "paper", "source_url": "https://..."}
+  "job_id": "djob_7d1e4c8a9b2f3e6d",
+  "status": "pending",
+  "estimated_chunks": 64,
+  "credits_reserved": 11.4
 }
 ```
 
-| Source | Limit | When to use |
-|--------|-------|-------------|
-| `url` | 10 MB fetched content | Document is on the web. Fetched server-side over plain HTTP (no browser rendering). Oversized bodies are refused, never truncated |
-| `blob` | 10 MB decoded | You already hold the bytes and they're small. Base64 inflates the JSON body ~1.33× |
-| `upload_id` | Tier limit (up to 200 MB) | Large files. Two-step: upload raw bytes first, then reference the receipt |
+**There is no `doc_id` yet** — on the URL branch we haven't fetched the bytes,
+so the document doesn't exist to be named. Poll the job; `doc_id` appears there.
+
+### 1b. Inline blob
+
+```bash
+curl -X POST https://api.iney.io/v1/documents \
+  -H "X-API-Key: sk_live_your_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "blob": {
+      "content_base64": "JVBERi0xLjQK...",
+      "mime": "application/pdf",
+      "filename": "report.pdf"
+    },
+    "options": {"chunk_profile": "processing"}
+  }'
+```
+
+```json
+{
+  "doc_id": "doc_9f2c4a1b8e3d5f7a2c6b0d94",
+  "job_id": "djob_7d1e4c8a9b2f3e6d",
+  "status": "pending",
+  "estimated_chunks": 214,
+  "credits_reserved": 26.4
+}
+```
+
+The bytes are in hand, so `doc_id` is known synchronously.
+
+**You do not supply a content hash.** The address of a blob is shared by every
+tenant who uploads the same content, so the digest is computed by us from the
+bytes we actually received.
+
+**Send `filename` whenever you have it.** Markdown, plain text, HTML and FB2
+have no magic bytes — they're routed by MIME or extension. A browser file input
+defaults to `application/octet-stream`, and without a name those formats resolve
+to `UNSUPPORTED_FORMAT`.
+
+### 1c. Two-phase upload (large documents)
+
+Over the 10 MB inline cap, send the raw bytes first. **Raw** — not multipart,
+not base64, not JSON. A 200 MB book on the way to storage must not meet a parser.
+
+```bash
+curl -X POST https://api.iney.io/v1/uploads \
+  -H "X-API-Key: sk_live_your_key" \
+  -H "Content-Type: application/epub+zip" \
+  -H "X-Document-Filename: book.epub" \
+  --data-binary @book.epub
+```
+
+```json
+{
+  "upload_id": "9c3f7a12-4b8e-4d2f-9a61-0e5d7c3b8f04",
+  "content_sha": "9a1c4e7b2d5f8036...",
+  "byte_size": 68157440,
+  "expires_at": "2026-08-21T10:00:00Z"
+}
+```
+
+`201`, not `202`: the receipt exists and nothing is queued. **Nothing here is
+charged and nothing here is a document yet** — the bill starts at
+`POST /v1/documents`.
+
+`content_sha` is output only, so you can verify end-to-end what we received.
+You cannot supply it: a client who could name an address could write into a blob
+another tenant's corpus points at.
+
+Then claim the receipt:
+
+```json
+{
+  "upload_id": "9c3f7a12-4b8e-4d2f-9a61-0e5d7c3b8f04",
+  "options": {"chunk_profile": "processing"}
+}
+```
+
+The answer is the blob branch's — `doc_id` synchronously, because the bytes are
+already ours.
+
+A receipt is claimable for **24 hours** by default. After that,
+`410 UPLOAD_EXPIRED` — the bytes were here and are not any more. That's a
+different status from `404 UPLOAD_NOT_FOUND` on purpose: re-uploading and
+fixing a typo are different actions, and the status tells you which you need.
 
 ### Options
 
 | Field | Values | Default | Meaning |
-|-------|--------|---------|---------|
-| `options.chunk_profile` | `processing` \| `retrieval` | `processing` | `processing` = large chunks (~2000 tokens) for LLM reading; `retrieval` = small chunks (~512 tokens) matching vector-search granularity. Unknown values are rejected, never silently defaulted |
-| `options.ocr` | `auto` \| `force` \| `off` | `auto` | Reserved; OCR is not active yet |
+|---|---|---|---|
+| `options.chunk_profile` | `processing`, `retrieval` | `processing` | Chunk size target. `processing` ≈ 2000 tokens, for LLM passes; `retrieval` ≈ 512, for embedding and search |
+| `options.ocr` | — | off | Reserved. Scanned-document OCR arrives with Phase 3 |
+| `metadata` | object, five known fields | — | What **you** say about the document. See below |
 
-### Client metadata
+The profile is **part of the document's identity** — the same bytes chunked two
+ways are two corpora, not one.
 
-Your `metadata` values always outrank what the extractor finds in the file. `pub_date` accepts `YYYY-MM-DD`, `YYYY-MM`, `YYYY`, or RFC3339. `source_type` must be one of `book`, `article`, `paper`, `encyclopedia`, `aggregate`, `unknown` — invalid values are dropped silently. When you don't set them, Iney infers: EPUB/FB2 ⇒ `book`; large or academic-looking PDFs ⇒ `book`/`paper`; HTML pub_date comes only from explicit markup (JSON-LD `datePublished`, `article:published_time`, `<meta name="date">`) — never guessed from page text.
+### `metadata` — your word beats ours
 
-### Idempotency
+```json
+{
+  "metadata": {
+    "title": "Мемуары",
+    "author": "Иванов И.",
+    "pub_date": "1950-01-01",
+    "source_type": "book",
+    "source_url": "https://archive.example.org/book.epub"
+  }
+}
+```
 
-Pass an `Idempotency-Key` header to make the submit safe to retry: a replay returns the original job without reserving credits twice.
+Five fields, all optional, all strings. It is not a free-form bag — unknown keys
+are ignored, not stored.
 
-## Uploading large files
+**Anything you set here outranks what we extract or guess.** For a blob upload
+there is no URL and no heuristic worth trusting over the owner of the corpus.
+This is the supported way to give a PDF a title, since we don't extract one.
 
-`POST /v1/uploads` takes the **raw document bytes as the request body** — not multipart, not JSON:
+These values are denormalised onto **every chunk** (`author`, `pub_date`,
+`source_type`, `source_url`), so they travel with the text into your vector
+store.
+
+### Supported formats
+
+| Format | MIME | Notes |
+|---|---|---|
+| PDF | `application/pdf` | Text layer only in Phase 1. A scanned PDF yields `EMPTY_CONTENT` |
+| EPUB | `application/epub+zip` | |
+| DOCX | `application/vnd.openxmlformats-officedocument.wordprocessingml.document` | |
+| FB2 | `application/x-fictionbook+xml`, `application/fb2+xml` | |
+| HTML | `text/html`, `application/xhtml+xml` | |
+| Text / Markdown | `text/plain`, `text/markdown` | |
+
+We sniff content first, then MIME, then extension — a wrong `mime` from a client
+does not decide the outcome by itself.
+
+`title` is extracted for EPUB, FB2, HTML and text. **Not for PDF** — there is no
+reliable heuristic, so PDFs arrive untitled. Put your own in `metadata`.
+
+---
+
+## 2. Polling the job
 
 ```bash
-curl -X POST https://api.iney.io/v1/uploads \
-  -H "X-API-Key: YOUR_API_KEY" \
-  -H "Content-Type: application/pdf" \
-  -H "X-Document-Filename: report.pdf" \
-  --data-binary @report.pdf
+curl https://api.iney.io/v1/jobs/djob_7d1e4c8a9b2f3e6d \
+  -H "X-API-Key: sk_live_your_key"
 ```
 
 ```json
 {
-  "upload_id": "8f14e45f-...",
-  "content_sha": "b5bb9d80...",
-  "byte_size": 48211234,
-  "expires_at": "2026-08-23T10:00:00Z"
-}
-```
-
-- `Content-Type` and `X-Document-Filename` (or `?filename=`) are the format hints. **Set the filename for `.txt`, `.md`, `.html`, `.fb2`** — these have no magic bytes, so without a hint detection may fail. PDF/EPUB/DOCX are also detected by content sniffing, which wins over a wrong MIME.
-- The receipt is reusable until `expires_at` and is claimed by `POST /v1/documents {"upload_id": ...}`.
-
-## Supported formats
-
-| Format | Extensions | MIME |
-|--------|-----------|------|
-| PDF | `.pdf` | `application/pdf` |
-| DOCX | `.docx` | `application/vnd.openxmlformats-officedocument.wordprocessingml.document` |
-| EPUB | `.epub` | `application/epub+zip` |
-| FB2 | `.fb2` | `application/x-fictionbook+xml`, `application/fb2+xml` |
-| HTML | `.html` `.htm` `.xhtml` | `text/html`, `application/xhtml+xml` |
-| Markdown | `.md` `.markdown` | `text/markdown`, `text/x-markdown` |
-| Plain text | `.txt` `.text` | `text/plain` |
-
-Unsupported input fails the job with `error_code: UNSUPPORTED_FORMAT`.
-
-## Polling the job
-
-`GET /v1/jobs/{job_id}`:
-
-```json
-{
-  "job_id": "djob_a1b2c3d4e5f60718",
+  "job_id": "djob_7d1e4c8a9b2f3e6d",
   "kind": "document_extract",
-  "status": "done",
-  "doc_id": "doc_9f8e7d6c5b4a39281706f5e4",
+  "status": "running",
+  "doc_id": "doc_9f2c4a1b8e3d5f7a2c6b0d94",
   "chunk_profile": "processing",
-  "estimated_chunks": 120,
+  "estimated_chunks": 214,
   "chunks_done": 96,
-  "actual_chunks": 96,
-  "dead_chunks": 0,
-  "credits_used": 14.6,
-  "created_at": "2026-08-22T10:00:00Z",
-  "updated_at": "2026-08-22T10:00:41Z"
+  "created_at": "2026-08-20T10:00:00Z",
+  "updated_at": "2026-08-20T10:04:12Z"
 }
 ```
 
-- **Dispatch on `kind`, not on the job-id prefix** — the same endpoint serves other job types.
-- Statuses: `pending` → `running` → terminal `done` | `partial` | `failed`.
-- `doc_id` appears once the content is resolved (immediately for blob/upload; after fetch for the URL branch).
-- `credits_used` semantics: **absent = not settled yet; present `0` = fully refunded; present N = final charge.** Never treat a missing field as zero.
-- On `failed`: `error_code` (closed vocabulary below) + `error` (human-readable, ≤500 chars).
+`GET /v1/jobs/{job_id}` serves both stages. **Read `kind` and `status`, never
+the id prefix** — the prefix is a convenience for humans reading logs, not a
+contract.
 
-| `error_code` | Meaning |
-|--------------|---------|
-| `FETCH_REJECTED` | URL source refused the fetch (4xx/blocked) |
-| `FETCH_UNAVAILABLE` | URL source unreachable |
-| `DOCUMENT_TOO_LARGE` | Over the size limit |
-| `UNSUPPORTED_FORMAT` | Format not in the table above |
-| `MALFORMED_DOCUMENT` | File is corrupt / not parseable |
-| `EMPTY_CONTENT` | Parsed to zero usable text |
-| `MAX_ATTEMPTS_EXCEEDED` | Transient failures exhausted retries |
-| `INTERNAL_ERROR` | Server-side failure |
+### Status vocabulary
 
-## Reading the document
+| `status` | Terminal | Meaning |
+|---|---|---|
+| `pending` | no | Accepted, not started |
+| `running` | no | In progress |
+| `done` | **yes** | Every chunk succeeded |
+| `partial` | **yes** | Some chunks are dead and the rest are finished. This is an outcome, not a stage |
+| `failed` | **yes** | The job produced nothing usable; `error_code` says why |
 
-`GET /v1/documents/{doc_id}`:
+`partial` is terminal. Nothing further will happen to that job — do not keep
+polling it waiting for `done`.
+
+### Absent is not zero
+
+This is the single most important rule for a typed client:
+
+> A field that is **absent** means *zero or unknown — we have not measured it*.
+> A field **present and zero** means *we measured it, and it is zero*.
+
+`chunks_done`, `chunks_dead` and `credits_used` are omitted while a job is
+pending. On a failed extract they are present and zero — that's a measured
+statement that no chunks were produced and nothing was charged.
+
+Decode them into nullable types (`*float64`, `Optional<number>`), not plain
+zero-valued ones. A plain `float64` spells "not counted yet" and "counted, zero"
+the same way.
+
+### Failure
 
 ```json
 {
-  "doc_id": "doc_9f8e7d6c5b4a39281706f5e4",
-  "status": "ready",
-  "chunk_profile": "processing",
-  "chunk_total": 96,
-  "title": "The Wonderful Wizard of Oz",
-  "source_type": "book",
-  "mime": "application/epub+zip",
-  "author": "L. Frank Baum",
-  "pub_date": "1998-06-01",
-  "toc": [{"title": "Chapter 1", "page": 1}],
-  "content_sha": "b5bb9d80...",
-  "created_at": "2026-08-22T10:00:00Z",
-  "updated_at": "2026-08-22T10:00:41Z"
+  "job_id": "djob_7d1e4c8a9b2f3e6d",
+  "kind": "document_extract",
+  "status": "failed",
+  "actual_chunks": 0,
+  "credits_used": 0,
+  "error_code": "UNSUPPORTED_FORMAT",
+  "error": "extract failed: unsupported format"
 }
 ```
 
-Document status: `extracting` → `ready` | `partial` | `failed`. A `ready`/`partial` document always has `chunk_total > 0`.
+**`error_code` is the contract. `error` is prose for a human.** Branch on the
+code; never parse the prose. We reword prose without notice — the code is a
+closed vocabulary and adding a value to it is a contract change we announce.
 
-## Reading chunks
+#### Extract failure codes
 
-`GET /v1/documents/{doc_id}/chunks?limit=100&cursor=<last_chunk_idx>` — cursor pagination by `chunk_idx`. `limit` default 100, max 1000. Omit `cursor` for the first page; stop when `next_cursor` is `null`:
+| `error_code` | What happened | Whose move |
+|---|---|---|
+| `UNSUPPORTED_FORMAT` | Nothing in the pipeline can read these bytes | Yours |
+| `MALFORMED_DOCUMENT` | Format recognised, content broken | Yours |
+| `EMPTY_CONTENT` | The parser ran and produced no text (e.g. a scanned PDF) | Yours |
+| `DOCUMENT_TOO_LARGE` | Over a size, expansion, entry-count, chunk-count or time ceiling | Yours |
+| `FETCH_REJECTED` | The source refused for good; retrying the same URL cannot help | Yours |
+| `FETCH_UNAVAILABLE` | The source never came back after our retries | Retry later |
+| `MAX_ATTEMPTS_EXCEEDED` | Attempts burnt with no cause recorded — "we gave up and don't know why" | Ours |
+| `INTERNAL_ERROR` | Our defect | Ours |
+
+A failed extract is **refunded in full**: `credits_used: 0`.
+
+#### `error_details` — the machine-readable half of a size refusal
+
+`DOCUMENT_TOO_LARGE` no longer means one thing. Since parse-time limits it
+covers five different ceilings, so the number alone was ambiguous:
+
+```json
+{
+  "error_code": "DOCUMENT_TOO_LARGE",
+  "error": "documents: document exceeds entries limit of 8320 entries",
+  "error_details": {
+    "limit_dimension": "entries",
+    "limit_value": 8320
+  }
+}
+```
+
+`limit_dimension` is a **value** from a closed vocabulary — `bytes`, `entries`,
+`chunks`, `seconds` — not a key name. A new ceiling adds a value, never a key
+your parser has to learn.
+
+`limit_value` is the ceiling that applied **to this document**, which is not
+always the number in our config: the archive-entries allowance is a function of
+document size.
+
+The field is **absent** — not empty — for every other code, for successful jobs,
+and for jobs that failed before it existed. An empty object or a zero
+`limit_value` would be a false statement.
+
+**A `DOCUMENT_TOO_LARGE` without `error_details` is a real answer, not a bug.**
+Not every size refusal names a dimension: a document that hit the read limit
+while we were fetching it is refused by a path that carries no measurement to
+report. Handle the absent case — `error_details` is optional on this code too,
+and a client that assumes it is always there will break on the fetch path.
+
+---
+
+## 3. Reading the corpus
+
+```bash
+curl "https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94/chunks?limit=100" \
+  -H "X-API-Key: sk_live_your_key"
+```
 
 ```json
 {
   "chunks": [
     {
-      "chunk": "Dorothy lived in the midst of the great Kansas prairies...",
-      "doc_id": "doc_9f8e7d6c5b4a39281706f5e4",
-      "chunk_idx": 0,
-      "chunk_total": 96,
-      "page": 1,
-      "section": "Chapter 1",
-      "source_url": "https://example.com/oz.epub",
-      "source_domain": "example.com",
+      "chunk": "Текст фрагмента документа…",
+      "source_url": "https://archive.example.org/book.epub",
+      "source_domain": "archive.example.org",
       "source_type": "book",
-      "author": "L. Frank Baum",
-      "pub_date": "1998-06-01",
+      "pub_date": "1950-01-01",
+      "author": "Иванов И.",
+      "doc_id": "doc_9f2c4a1b8e3d5f7a2c6b0d94",
+      "chunk_idx": 106,
+      "chunk_total": 214,
+      "page": 12,
+      "section": "Глава 3",
       "ocr_escalated": false,
       "status": "done"
     }
   ],
-  "chunk_total": 96,
-  "next_cursor": 99
+  "chunk_total": 214,
+  "next_cursor": 107
 }
 ```
 
-- Chunks are ordered by `chunk_idx`; document provenance (`author`, `pub_date`, `source_*`) is denormalized onto every chunk so each chunk is self-contained context for an LLM.
-- `pub_date` and `author` are `null` (not `""`) when unknown.
-- Chunk `status` is `done` or `dead` (`dead_reason` set); dead chunks preserve ordering without content.
+Every chunk carries the document's provenance, so a consumer holding a single
+chunk still knows what it's reading — that matters when chunks are fanned out
+into a vector store and come back one at a time.
 
-Fetch-all loop:
+### Paging
 
-```python
-cursor, chunks = None, []
-while True:
-    params = {"limit": 1000, **({"cursor": cursor} if cursor is not None else {})}
-    page = get(f"/v1/documents/{doc_id}/chunks", params=params).json()
-    chunks += page["chunks"]
-    cursor = page["next_cursor"]
-    if cursor is None:
-        break
+`next_cursor` is **the last `chunk_idx` on this page**, an integer rather than
+an opaque string. Request the first page without one, then pass it back as
+`?cursor=`. On the last page `next_cursor` is `null` — the key is always present,
+so `null` is a positive statement that you're done, not a missing field.
+
+Default page size 100, maximum 1000.
+
+### Holes are permanent
+
+`chunk_idx` is the index in the **original** corpus and keeps its holes forever.
+A dead chunk does not renumber its neighbours. That's what makes
+`(doc_id, chunk_idx)` a stable address you can store, and it's why
+`chunk_idx` in `/results` addresses the same chunks `/chunks` does.
+
+A chunk with `status: "dead"` carries `dead_reason`. Both are outside the
+ratified shape deliberately: a corpus with a hole you can't see is a corpus
+you'll silently mis-summarise.
+
+### The document itself
+
+```bash
+curl https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94 \
+  -H "X-API-Key: sk_live_your_key"
 ```
 
-## Deduplication
+Returns `status`, `chunk_profile`, `chunk_total`, `title`, `author`, `pub_date`,
+`mime`, `source_type`, a table of contents when the format has one, and
+`content_sha`.
 
-`doc_id` is deterministic: derived from your account + the content's SHA-256 + the chunk profile. Consequences:
+`404 DOCUMENT_NOT_FOUND` covers both "no such id" and "someone else's id" —
+scope, not existence. A 403 there would confirm the document exists.
 
-- Re-submitting identical bytes (any input route) returns **200** immediately: `{"doc_id": ..., "status": "ready", "credits_used": 0, "reason": "content_hash_match"}`. You are not charged the per-chunk price again.
-- The same content under the **other** `chunk_profile` is a different document (different `doc_id`), but parsing is served from cache — you pay only the flat fee, not re-extraction.
-- URL submissions dedup after the fetch: the job finishes `done` pointing at the existing `doc_id`, billed the flat fee only.
-- Different API keys never share `doc_id`s; documents are strictly tenant-scoped. A 404 is returned for other tenants' documents, indistinguishable from "does not exist".
+`DELETE /v1/documents/{doc_id}` removes the document and its corpus, and
+releases any credits still reserved against it.
 
-## Credits
+---
 
-Document processing is billed in **credits** (separate from scrape units):
+## 4. Running a prompt over the corpus
 
+```bash
+curl -X POST https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94/process \
+  -H "X-API-Key: sk_live_your_key" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: my-run-2026-08-29-01" \
+  -d '{
+    "prompt_template": "Extract every factual claim from this text:\n\n{{chunk}}",
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "facts": {"type": "array", "items": {"type": "object"}},
+        "topic": {"type": "string"}
+      },
+      "required": ["facts"]
+    },
+    "policy": {
+      "ladder": ["cheap"],
+      "max_attempts": 3,
+      "provider_structured_output": true
+    }
+  }'
 ```
-charge = 5.0 flat + 0.1 × chunks_produced
+
+```json
+{
+  "job_id": "pjob_5c2a9f1e7b3d0a48",
+  "doc_id": "doc_9f2c4a1b8e3d5f7a2c6b0d94",
+  "status": "pending",
+  "total_chunks": 211,
+  "credits_reserved": 63.4
+}
 ```
 
-- At accept, credits are **reserved** for `estimated_chunks` (`credits_reserved` in the 202 response). Insufficient balance → `402 INSUFFICIENT_CREDITS`.
-- At completion, the actual charge is settled; it is **capped at the reservation** — you never pay more than `credits_reserved`, even if the document produced more chunks than estimated.
-- `failed` jobs are fully refunded: `credits_used: 0`.
-- Dedup hits cost `0` (blob/upload route) or the flat fee only (URL route, parse-cache route).
+`total_chunks` is the **live** part of the corpus (211 of 214 here). Process
+covers extract-done chunks only; dead ones are not resurrected and not charged.
 
-## Deleting
+### `prompt_template`
 
-`DELETE /v1/documents/{doc_id}` → **204**. Removes the document and its chunks for your account. Deleting and re-submitting the same content produces the same `doc_id` but is a fresh, fully-billed extraction — `doc_id` is stable, the parse is not free after delete unless the parse cache still holds it.
+Your prompt, with `{{chunk}}` where the chunk text goes. We do not edit it —
+what you write is what the model sees.
 
-## Errors
+### `output_schema` — a filter, not an instruction
 
-Envelope (same as all Iney endpoints): `{"error": {"code", "message", "hint"?, "details"?}, "meta": {...}}`.
+This is the one thing worth reading twice.
 
-| Code | HTTP | When |
-|------|------|------|
-| `INVALID_REQUEST` | 400 | Zero or multiple sources, malformed body, bad `chunk_profile` |
-| `UNAUTHORIZED` / `INVALID_API_KEY` | 401 | Missing/invalid `X-API-Key` |
-| `INSUFFICIENT_CREDITS` | 402 | Balance below the reservation |
-| `DOCUMENTS_REQUIRES_UPGRADE` | 403 | Tier has no document processing |
-| `DOCUMENT_NOT_FOUND` / `JOB_NOT_FOUND` / `UPLOAD_NOT_FOUND` | 404 | Unknown or foreign-tenant id |
-| `UPLOAD_EXPIRED` | 410 | Upload receipt past `expires_at` |
-| `DOCUMENT_TOO_LARGE` | 413 | Over the inline (10 MB) or tier limit; `details.max_inline_bytes` included |
-| `DOCUMENTS_NOT_CONFIGURED` / `URL_INPUT_UNAVAILABLE` | 503 | Subsystem not available; retry later |
+`output_schema` is a JSON Schema we validate the model's answer **against, after
+the fact**. By default it is *not shown to the model*. A schema that says
+"return an object with `facts` and `topic`" does not, by itself, make the model
+return one — it makes us reject the answers that aren't one.
 
-## Agent checklist
+So: **describe the shape you want in `prompt_template` as well.** A schema that
+contradicts the prompt costs you `max_attempts` paid generations and then a dead
+chunk.
 
-1. Small file in hand → inline `blob`. Large file → `POST /v1/uploads` then `upload_id`. On the web → `url`.
-2. Always send `X-Document-Filename` / `blob.filename` for text-like formats.
-3. Use `Idempotency-Key` on submit if your runtime may retry.
-4. Poll `GET /v1/jobs/{job_id}`; branch on `kind` and `status`; treat `partial` as usable-with-gaps.
-5. Read `credits_used` as tri-state: absent = pending, `0` = refunded, N = charged.
-6. Page chunks with `cursor`/`next_cursor`; each chunk carries its own provenance — safe to feed to an LLM standalone.
-7. Before re-processing content you've seen, just re-submit — dedup makes it a free 200.
+Setting `policy.provider_structured_output: true` additionally asks the serving
+endpoint to constrain its own generation to the schema. That measurably improves
+the hit rate — one client measured +20 percentage points at a 2% increase in
+cost — but it is **not a guarantee**: not every gateway on a ladder supports the
+field, and our validator remains the thing that decides `done`. Which chunks
+actually got the constraint is reported per chunk as
+`structured_output_applied`.
+
+The flag **requires** `output_schema`. The pair is refused at accept
+(`400 INVALID_REQUEST`) rather than quietly downgraded.
+
+A schema that cannot compile is refused at accept too (`400 INVALID_SCHEMA`),
+before any credits are reserved — otherwise it would kill every chunk half an
+hour later.
+
+### `policy`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `ladder` | deployment default | Ordered list of **public Iney aliases** (`cheap`, `standard`). We escalate to the next rung when a rung fails |
+| `max_attempts` | 3 | Attempts per chunk across the whole ladder. Capped at 5 |
+| `provider_structured_output` | `false` | See above. Requires `output_schema` |
+
+**Ladder names are aliases, never providers.** Which model or gateway serves a
+chunk is ours to route and changes without touching your contract — you don't
+see it and you don't pay differently for it. Which aliases exist is a property
+of the deployment; naming one that isn't there gets
+`400 UNKNOWN_LADDER`, and the message lists what is available.
+
+### Idempotency
+
+Send `Idempotency-Key`. Replaying the same key with the **same** prompt, schema,
+ladder and `max_attempts` returns the original run. Replaying it with anything
+different is `409 IDEMPOTENCY_CONFLICT` — never a silent replay of the earlier
+run and never a second charge.
+
+### Preconditions
+
+| Status | Code | Meaning |
+|---|---|---|
+| 409 | `DOCUMENT_NOT_READY` | The corpus isn't built yet. Poll the extract job. The request is fine; the state isn't — wait rather than change anything |
+| 409 | `EMPTY_CORPUS` | Every chunk died. There is nothing to run over, and accepting it would reserve credits for no work |
+| 503 | `PROCESS_NOT_CONFIGURED` | This deployment has no LLM ladder wired, or process isn't priced here. Nothing about your request is wrong |
+
+---
+
+## 5. Reading the results
+
+```bash
+curl "https://api.iney.io/v1/jobs/pjob_5c2a9f1e7b3d0a48/results" \
+  -H "X-API-Key: sk_live_your_key"
+```
+
+```json
+{
+  "results": [
+    {
+      "chunk_idx": 6,
+      "status": "done",
+      "output": {"facts": [{"subject": "Иванов", "predicate": "родился", "object": "1901"}], "topic": "биография"},
+      "ladder_step": "cheap",
+      "attempts": 1,
+      "structured_output_applied": true
+    },
+    {
+      "chunk_idx": 8,
+      "status": "dead",
+      "error": "output_not_json: output is not valid JSON: unexpected EOF",
+      "error_code": "OUTPUT_NOT_JSON",
+      "ladder_step": "cheap",
+      "attempts": 3,
+      "structured_output_applied": false
+    }
+  ],
+  "next_cursor": 7
+}
+```
+
+`output` is inline, paged 20 at a time, same cursor rule as `/chunks`. Twenty is
+also the **maximum** — a larger `limit` is silently reduced, because every row is
+an object read out of storage and a big page is a fan-out of reads on one
+request.
+`chunk_idx` is the original corpus index, so results and chunks address the same
+things.
+
+`structured_output_applied` reports what the endpoint that served **this chunk**
+was actually asked to do — per chunk, because one ladder alias resolves to a
+pool. The key is **absent** while a chunk has had no attempt at all; that's a
+third state, not a `false`.
+
+### Per-chunk failure codes
+
+| `error_code` | What happened | Whose move |
+|---|---|---|
+| `OUTPUT_NOT_JSON` | The answer didn't parse as JSON — your schema was never consulted | Ours: a reasoning preamble, a truncation, an error page |
+| `SCHEMA_VALIDATION` | The answer parsed, and **your** `output_schema` rejected it | Yours: fix the schema or the prompt |
+| `EMPTY_OUTPUT` | The model answered with nothing | Ours |
+| `LLM_UNAVAILABLE` | The rung was unreachable or refused | Ours |
+| `INTERNAL_ERROR` | Our defect, or an unclassified cause | Ours |
+
+Both failure branches burn an attempt and drop the chunk to `dead` after the
+ladder is exhausted. They differ in name and in who should look at it.
+
+The `output_not_json:` / `schema_validation:` prefixes in `error` are reading
+convenience, not API. Branch on `error_code`.
+
+### What `done` means
+
+`done` on a process job means every chunk answered — and, when `output_schema`
+was set, that every answer validates against it.
+
+It does **not** mean the model was right. `done` is "passed your schema", not
+"the content is correct".
+
+---
+
+## 6. What you are charged
+
+We publish the **shape** of the bill rather than fixed numbers: prices live in
+deployment policy and a hardcoded figure in a doc goes stale silently. Your
+actual numbers are in `credits_reserved` on accept and `credits_used` on the
+finished job.
+
+| Event | Charged |
+|---|---|
+| `POST /v1/uploads` | Nothing. A receipt is not a document |
+| Extract, succeeded | A flat fee (fetch + hash + storage) plus a per-live-chunk fee |
+| Extract, parse-cache hit | The flat fee only — the bytes were fetched, nothing was parsed |
+| Extract, failed | **Nothing.** Full refund |
+| Extract, dead chunks | Not charged — you can't use them |
+| Process | Per 1000 tokens actually spent on the ladder, times the alias's multiplier |
+| Process, dead chunks | **Not charged**, even though the provider was paid for the attempts |
+| `DELETE` a document mid-flight | Reservation released in full |
+
+### `credits_reserved` is an estimate, not a ceiling
+
+On accept we reserve an estimate. It is a **density guess from the format**, not
+a measurement — on the URL branch, before we've fetched anything, it's a
+constant.
+
+If the real run costs more, we take a **second reservation** for the difference
+and bill the true amount. The estimate does not cap the bill.
+
+Two consequences:
+
+1. **Don't budget from `credits_reserved`.** A 65 MB EPUB whose accept-time
+   estimate was 214 chunks parsed into 1893.
+2. A run that produced results we couldn't fully charge for reports
+   `credits_shortfall` on the job. You keep the results.
+
+### The two 402s are different
+
+| Code | Meaning | Fix |
+|---|---|---|
+| `QUOTA_EXCEEDED` | Your daily request quota is spent. `details.quota_reset_at` says when the door reopens | Wait |
+| `INSUFFICIENT_CREDITS` | The ledger refused the reservation | Top up |
+
+Waiting fixes one; it will never fix the other.
+
+---
+
+## 7. Error envelope
+
+Every synchronous refusal on these endpoints has one shape:
+
+```json
+{
+  "error": {
+    "code": "DOCUMENT_TOO_LARGE",
+    "message": "document exceeds the inline request size limit",
+    "hint": "Send it to POST /v1/uploads instead — that path has no inline cap",
+    "details": {"max_inline_bytes": 10485760}
+  },
+  "meta": {
+    "request_id": "req_0123456789abcdef0123456789abcdef",
+    "edge": "zrh1"
+  }
+}
+```
+
+`code` is the contract. `message` and `hint` are for humans. `details` is
+present only when a refusal carries a number, and its keys depend on the code.
+
+Quote `meta.request_id` when you report a problem.
+
+### Status codes
+
+| Status | Code | Endpoint | Meaning |
+|---|---|---|---|
+| 400 | `INVALID_REQUEST` | documents, process | Malformed body, unknown `chunk_profile`, both `url` and `blob`, neither |
+| 400 | `INVALID_SCHEMA` | process | `output_schema` doesn't compile |
+| 400 | `UNKNOWN_LADDER` | process | No such alias on this deployment |
+| 401 | `UNAUTHORIZED` | any | No key at all |
+| 401 | `INVALID_API_KEY` | any | Malformed, or no such key — the same answer for both, deliberately |
+| 402 | `QUOTA_EXCEEDED` | any | Daily quota spent |
+| 402 | `INSUFFICIENT_CREDITS` | documents, process | Ledger refused the reservation |
+| 403 | `API_KEY_DISABLED` | any | This credential was switched off; another key works |
+| 403 | `ACCOUNT_DISABLED` | any | The owner was switched off; no key works |
+| 403 | `API_KEY_EXPIRED` | any | Genuine key, past its expiry |
+| 403 | `DOCUMENTS_REQUIRES_UPGRADE` | documents | Tier gate |
+| 404 | `DOCUMENT_NOT_FOUND` | documents | No such document **for you** |
+| 404 | `JOB_NOT_FOUND` | jobs | No such job **for you** |
+| 404 | `UPLOAD_NOT_FOUND` | documents | No such receipt **for you** |
+| 409 | `DOCUMENT_NOT_READY` | process | Corpus not built yet |
+| 409 | `EMPTY_CORPUS` | process | Nothing to run over |
+| 409 | `IDEMPOTENCY_CONFLICT` | process | Same key, different request |
+| 410 | `UPLOAD_EXPIRED` | documents | The receipt outlived its TTL |
+| 413 | `DOCUMENT_TOO_LARGE` | documents, uploads | Over the inline cap or your tier's cap; `details` says which |
+| 500 | `INTERNAL_ERROR` | any | Our defect. Nothing about our internals leaks into the message |
+| 503 | `DOCUMENTS_NOT_CONFIGURED` | documents | Pipeline not deployed here |
+| 503 | `PROCESS_NOT_CONFIGURED` | process | No ladder or no price here |
+| 503 | `URL_INPUT_UNAVAILABLE` | documents | No fetcher wired here |
+
+The three "not found for you" codes are the same answer whether the id is a typo
+or belongs to another tenant. A 403 would confirm the thing exists.
+
+---
+
+## Reference: what the fields mean
+
+### `POST /v1/documents` request
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `url` | string | one of three | Public URL we fetch |
+| `blob.content_base64` | string | one of three | Under 10 MB decoded |
+| `blob.mime` | string | with blob | Verified against content, not trusted |
+| `blob.filename` | string | with blob | Decides format for MIME-less types |
+| `upload_id` | string | one of three | Receipt from `POST /v1/uploads` |
+| `options.chunk_profile` | string | no | `processing` (default) or `retrieval` |
+| `metadata` | object | no | `title`, `author`, `pub_date`, `source_type`, `source_url` — outrank what we extract |
+
+### Job fields
+
+| Field | Present when | Notes |
+|---|---|---|
+| `kind` | always | `document_extract` or `document_process` |
+| `status` | always | See vocabulary above |
+| `doc_id` | once known | Absent on a URL job until the fetch succeeds |
+| `estimated_chunks` | extract | The guess made at accept |
+| `actual_chunks` | once counted | Nullable: distinguishes "zero" from "not counted" |
+| `chunks_done` / `chunks_dead` | once nonzero-or-measured | Absent means not measured |
+| `total_chunks` | process | Live chunks the run covers |
+| `ladder` | process | The aliases you asked for |
+| `credits_used` | terminal | Nullable |
+| `credits_shortfall` | process, when it happened | Results we produced but couldn't fully bill |
+| `error_code` / `error` | terminal failure | Code is contract, prose is not |
+| `error_details` | some `DOCUMENT_TOO_LARGE`, never another code | `{limit_dimension, limit_value}`. Optional even on that code — see above |
+
+---
+
+## Related
+
+- [Getting Started](quickstart.md) — your first request against the API
+- [Tiers](tiers.md) — what each tier permits, including access to this pipeline
+- [Discover](discover.md) — structured extraction from web pages
