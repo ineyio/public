@@ -161,8 +161,9 @@ The `recipe` block is omitted when `options.return_recipe=false`. On errors, `er
 | `DISCOVER_LOW_CONFIDENCE` | 422 | Low confidence in result. `error.partial_recipe` included when available |
 | `DISCOVER_LLM_TIMEOUT` | 503 | LLM timed out. Retry in a few seconds |
 | `DISCOVER_LLM_ERROR` | 503 | LLM provider error. Retry in a few seconds |
+| `DISCOVER_ERROR` | 500 | Unclassified failure. Retry, or contact support with `meta.request_id` |
 
-Generic codes also apply: `INVALID_REQUEST` (400, missing `url`/`intent`), `CONCURRENCY_LIMIT`, quota errors on the anonymous path.
+Generic codes also apply: `INVALID_REQUEST` (400, malformed JSON or missing `url`/`intent`), `CONCURRENCY_LIMIT` (503, with `Retry-After`), `QUOTA_EXCEEDED` (402, daily quota spent; resets at 00:00 UTC), and the API-key errors (`INVALID_API_KEY`, `API_KEY_DISABLED`, …) when you send a key.
 
 ## Completeness — did the recipe get everything?
 

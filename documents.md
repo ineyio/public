@@ -23,7 +23,7 @@ Every endpoint on this page requires an API key and a tier that permits the
 document pipeline.
 
 ```
-X-API-Key: sk_live_your_key
+X-API-Key: iney_live_your_key
 ```
 
 A tier without access gets `403 DOCUMENTS_REQUIRES_UPGRADE`. This check runs
@@ -47,7 +47,7 @@ A document arrives one of three ways. Set **exactly one** of `url`, `blob`,
 
 ```bash
 curl -X POST https://api.iney.io/v1/documents \
-  -H "X-API-Key: sk_live_your_key" \
+  -H "X-API-Key: iney_live_your_key" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://archive.example.org/book.epub",
@@ -71,7 +71,7 @@ so the document doesn't exist to be named. Poll the job; `doc_id` appears there.
 
 ```bash
 curl -X POST https://api.iney.io/v1/documents \
-  -H "X-API-Key: sk_live_your_key" \
+  -H "X-API-Key: iney_live_your_key" \
   -H "Content-Type: application/json" \
   -d '{
     "blob": {
@@ -111,7 +111,7 @@ not base64, not JSON. A 200 MB book on the way to storage must not meet a parser
 
 ```bash
 curl -X POST https://api.iney.io/v1/uploads \
-  -H "X-API-Key: sk_live_your_key" \
+  -H "X-API-Key: iney_live_your_key" \
   -H "Content-Type: application/epub+zip" \
   -H "X-Document-Filename: book.epub" \
   --data-binary @book.epub
@@ -210,7 +210,7 @@ reliable heuristic, so PDFs arrive untitled. Put your own in `metadata`.
 
 ```bash
 curl https://api.iney.io/v1/jobs/djob_7d1e4c8a9b2f3e6d \
-  -H "X-API-Key: sk_live_your_key"
+  -H "X-API-Key: iney_live_your_key"
 ```
 
 ```json
@@ -332,7 +332,7 @@ and a client that assumes it is always there will break on the fetch path.
 
 ```bash
 curl "https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94/chunks?limit=100" \
-  -H "X-API-Key: sk_live_your_key"
+  -H "X-API-Key: iney_live_your_key"
 ```
 
 ```json
@@ -340,6 +340,7 @@ curl "https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94/chunks?limit
   "chunks": [
     {
       "chunk": "Текст фрагмента документа…",
+      "chunk_sha": "214ed390450322b6c1b248eda92ea154cba5edda8940629dbf21d80af784de8d",
       "source_url": "https://archive.example.org/book.epub",
       "source_domain": "archive.example.org",
       "source_type": "book",
@@ -351,7 +352,10 @@ curl "https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94/chunks?limit
       "page": 12,
       "section": "Глава 3",
       "ocr_escalated": false,
-      "status": "done"
+      "status": "done",
+      "corpus_version": "epub/4+chunk/2",
+      "char_from": 2968,
+      "char_to": 2994
     }
   ],
   "chunk_total": 214,
@@ -362,6 +366,29 @@ curl "https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94/chunks?limit
 Every chunk carries the document's provenance, so a consumer holding a single
 chunk still knows what it's reading — that matters when chunks are fanned out
 into a vector store and come back one at a time.
+
+`corpus_version` names the parser and the chunker that produced this corpus. It
+is fixed once the document is `ready` or `partial`. `(doc_id, chunk_idx)` is
+stable while the document lives, but deleting a document and uploading the same
+bytes again gives the same `doc_id` over today's parser and chunker. If you store
+citations, store `corpus_version` next to them: a different value means the text
+at that address may have changed. `null` means the version is unknown: the
+document was parsed before this field existed, or the parser could not name
+itself. Treat the value as an opaque string and compare it for equality.
+
+`chunk_sha` is the hex SHA-256 of the UTF-8 bytes of `chunk`, exactly as sent.
+Every chunk has it, dead and empty ones included. Store it next to a citation:
+`corpus_version` tells you the text at an address *may* have changed, while a
+different `chunk_sha` tells you it *did*.
+
+`char_from` and `char_to` are where the chunk lies in the
+[document text](#the-document-text): a half-open range `[char_from, char_to)`
+counted in **Unicode code points**, not bytes and not UTF-16 units. The range
+starts and ends on a non-space character. Its text equals `chunk` up to
+whitespace: chunking rewrites the spaces and line breaks between words and
+paragraphs, never the words. Ranges of consecutive chunks are in order and do
+not overlap. Both are `null` when the address is unknown: the document was
+extracted before 2026-11-08. The keys are always present.
 
 ### Paging
 
@@ -383,22 +410,109 @@ A chunk with `status: "dead"` carries `dead_reason`. Both are outside the
 ratified shape deliberately: a corpus with a hole you can't see is a corpus
 you'll silently mis-summarise.
 
+### Listing your documents
+
+```bash
+curl "https://api.iney.io/v1/documents?limit=100" \
+  -H "X-API-Key: iney_live_your_key"
+```
+
+```json
+{
+  "documents": [
+    {
+      "doc_id": "doc_9f2c4a1b8e3d5f7a2c6b0d94",
+      "status": "ready",
+      "chunk_profile": "processing",
+      "chunk_total": 214,
+      "title": "Название книги",
+      "author": "Иванов И.",
+      "pub_date": "1950-01-01",
+      "source_url": "https://archive.example.org/book.epub",
+      "source_type": "book",
+      "mime": "application/epub+zip",
+      "content_sha": "9f2c4a1b…",
+      "created_at": "2026-10-24T12:00:00Z",
+      "updated_at": "2026-10-24T12:03:11Z"
+    }
+  ],
+  "total": 7,
+  "next_cursor": "MjAyNi0xMC0yNFQxMjowMDowMC4xMjM0NTZafGRvY185ZjJj"
+}
+```
+
+This is how you learn what we hold of yours without asking us: every document
+of your tenant, newest first, plus `total` — the count under the same filter.
+The table of contents is left out of the rows; `GET /v1/documents/{doc_id}`
+carries it.
+
+Paging follows the `/chunks` rules, with one difference: `next_cursor` here is
+an **opaque string**, because the position is a pair (creation time, `doc_id`)
+and you should never assemble one by hand. Pass it back as `?cursor=`; `null`
+means you have everything. Default page size 100, maximum 1000. A cursor this
+endpoint did not issue is `400 INVALID_REQUEST`, never a silent restart from
+the first page.
+
+`?status=` narrows both the rows and `total` to one of `extracting`, `ready`,
+`partial`, `failed`; anything else is `400 INVALID_REQUEST`.
+
+Deleted documents are not listed — the row is gone, not hidden.
+
 ### The document itself
 
 ```bash
 curl https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94 \
-  -H "X-API-Key: sk_live_your_key"
+  -H "X-API-Key: iney_live_your_key"
 ```
 
 Returns `status`, `chunk_profile`, `chunk_total`, `title`, `author`, `pub_date`,
-`mime`, `source_type`, a table of contents when the format has one, and
-`content_sha`.
+`mime`, `source_type`, a table of contents when the format has one,
+`content_sha`, `corpus_version` (see [Chunks](#paging) above: `null` when
+unknown), and `corpus_text_sha` with `corpus_text_runes` — the SHA-256 and the
+length in code points of the [document text](#the-document-text). Both are
+`null` when no text is stored.
 
 `404 DOCUMENT_NOT_FOUND` covers both "no such id" and "someone else's id" —
 scope, not existence. A 403 there would confirm the document exists.
 
-`DELETE /v1/documents/{doc_id}` removes the document and its corpus, and
-releases any credits still reserved against it.
+`DELETE /v1/documents/{doc_id}` removes the document, its corpus and its text,
+and releases any credits still reserved against it.
+
+### The document text
+
+```bash
+curl https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94/text \
+  -H "X-API-Key: iney_live_your_key"
+```
+
+Returns the text the corpus was cut from, as `text/plain; charset=utf-8`. This is
+the string that `char_from` and `char_to` of the chunks address. It is the
+document's extracted text, not the bytes you sent: paragraphs are separated by
+one blank line, line endings are `\n`, a byte order mark and NUL bytes are
+removed. Free.
+
+Cut a chunk out by code points:
+
+```python
+text = resp.content.decode("utf-8")      # Python str indexes code points
+quote = text[chunk["char_from"]:chunk["char_to"]]
+```
+
+```js
+const cps = Array.from(await resp.text());  // JS strings index UTF-16 units
+const quote = cps.slice(chunk.char_from, chunk.char_to).join("");
+```
+
+The `ETag` is `corpus_text_sha` in quotes. Send it back as `If-None-Match` and
+an unchanged text answers `304` with no body. The text does not change once the
+document is `ready`, `partial` or `failed`.
+
+| Answer | When |
+|---|---|
+| `200` | The text is stored |
+| `409 DOCUMENT_NOT_READY` | The document is still `extracting` and its text is not written yet. Poll the job |
+| `404 CORPUS_TEXT_NOT_STORED` | The document was extracted before 2026-11-08, when texts were not kept. Delete it and upload it again to get the text and chunk addresses |
+| `404 DOCUMENT_NOT_FOUND` | No such id, or someone else's id |
 
 ---
 
@@ -406,7 +520,7 @@ releases any credits still reserved against it.
 
 ```bash
 curl -X POST https://api.iney.io/v1/documents/doc_9f2c4a1b8e3d5f7a2c6b0d94/process \
-  -H "X-API-Key: sk_live_your_key" \
+  -H "X-API-Key: iney_live_your_key" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: my-run-2026-08-29-01" \
   -d '{
@@ -508,7 +622,7 @@ run and never a second charge.
 
 ```bash
 curl "https://api.iney.io/v1/jobs/pjob_5c2a9f1e7b3d0a48/results" \
-  -H "X-API-Key: sk_live_your_key"
+  -H "X-API-Key: iney_live_your_key"
 ```
 
 ```json
@@ -563,6 +677,25 @@ ladder is exhausted. They differ in name and in who should look at it.
 
 The `output_not_json:` / `schema_validation:` prefixes in `error` are reading
 convenience, not API. Branch on `error_code`.
+
+### A chunk waiting for a route
+
+If the router has nobody to send a chunk to, because every gateway behind the
+rung is out of rotation, the chunk **waits** instead of failing:
+
+- it stays `running`, and `attempts` doesn't grow;
+- `error` starts with `ladder unroutable`, and `error_code` is empty, because a
+  wait is not a verdict on the chunk;
+- we retry every 30–90 seconds and don't escalate to the next rung;
+- waiting costs nothing.
+
+The wait ends when a route comes back, or once the job is **6 hours old, counted
+from its creation**. After that, chunks with no route spend attempts as usual and
+end `dead` with `LLM_UNAVAILABLE`, so a job never stays `running` for ever.
+
+A gateway that we reach and that fails is an ordinary failed attempt. During a
+long outage our retries can reach a gateway that is still failing, so `attempts`
+can grow and some chunks can die before the 6 hours are up.
 
 ### What `done` means
 
@@ -659,9 +792,10 @@ Quote `meta.request_id` when you report a problem.
 | 403 | `API_KEY_EXPIRED` | any | Genuine key, past its expiry |
 | 403 | `DOCUMENTS_REQUIRES_UPGRADE` | documents | Tier gate |
 | 404 | `DOCUMENT_NOT_FOUND` | documents | No such document **for you** |
+| 404 | `CORPUS_TEXT_NOT_STORED` | text | The document was extracted before its text was kept; delete and upload again |
 | 404 | `JOB_NOT_FOUND` | jobs | No such job **for you** |
 | 404 | `UPLOAD_NOT_FOUND` | documents | No such receipt **for you** |
-| 409 | `DOCUMENT_NOT_READY` | process | Corpus not built yet |
+| 409 | `DOCUMENT_NOT_READY` | process, text | Corpus or text not built yet |
 | 409 | `EMPTY_CORPUS` | process | Nothing to run over |
 | 409 | `IDEMPOTENCY_CONFLICT` | process | Same key, different request |
 | 410 | `UPLOAD_EXPIRED` | documents | The receipt outlived its TTL |

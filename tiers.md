@@ -46,7 +46,7 @@ All Anonymous features plus:
 
 ## Document processing & vector search
 
-The [document pipeline](documents.md) (`/v1/uploads`, `/v1/documents*`) and vector endpoints (`/v1/index`, `/v1/retrieve`) are gated per tier and not included in Anonymous or Free. Calling them returns `403 DOCUMENTS_REQUIRES_UPGRADE` / `403 VES_REQUIRES_UPGRADE`. Contact us for access during beta.
+The [document pipeline](documents.md) (`/v1/uploads`, `/v1/documents*`, `/v1/jobs/*`) and vector endpoints (`/v1/index`, `/v1/retrieve`, `DELETE /v1/namespace/{ns}`, `GET /v1/namespaces`) are gated per tier and not included in Anonymous or Free. Calling them returns `403 DOCUMENTS_REQUIRES_UPGRADE` / `403 VES_REQUIRES_UPGRADE`. Contact us for access during beta.
 
 ## Unit costs
 
