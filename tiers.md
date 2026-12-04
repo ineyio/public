@@ -73,3 +73,5 @@ The live price list (including egress classes currently in effect) is returned i
 ## Blocked domains (beta)
 
 During beta, the following domains are blocked for public tiers (matched by base domain, subdomains included): google.com, linkedin.com, facebook.com, instagram.com, twitter.com, x.com, amazon.com, cloudflare.com.
+
+The check runs on `POST /v1/scrape`, `POST /v1/discover` and the `url` branch of `POST /v1/documents`, before any work is done, and answers `403 HARD_TARGET_BLOCKED`; nothing is charged.

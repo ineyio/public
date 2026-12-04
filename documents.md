@@ -67,6 +67,10 @@ curl -X POST https://api.iney.io/v1/documents \
 **There is no `doc_id` yet** — on the URL branch we haven't fetched the bytes,
 so the document doesn't exist to be named. Poll the job; `doc_id` appears there.
 
+A `url` on a domain blocked for your tier is refused at once with
+`403 HARD_TARGET_BLOCKED` — the same check and answer as `/v1/scrape` — before
+a job is created or anything is reserved.
+
 ### 1b. Inline blob
 
 ```bash
@@ -791,6 +795,7 @@ Quote `meta.request_id` when you report a problem.
 | 403 | `ACCOUNT_DISABLED` | any | The owner was switched off; no key works |
 | 403 | `API_KEY_EXPIRED` | any | Genuine key, past its expiry |
 | 403 | `DOCUMENTS_REQUIRES_UPGRADE` | documents | Tier gate |
+| 403 | `HARD_TARGET_BLOCKED` | documents | `url` is on a domain blocked for your tier |
 | 404 | `DOCUMENT_NOT_FOUND` | documents | No such document **for you** |
 | 404 | `CORPUS_TEXT_NOT_STORED` | text | The document was extracted before its text was kept; delete and upload again |
 | 404 | `JOB_NOT_FOUND` | jobs | No such job **for you** |

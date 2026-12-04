@@ -155,6 +155,7 @@ The `recipe` block is omitted when `options.return_recipe=false`. On errors, `er
 
 | Code | HTTP | Description |
 |------|------|-------------|
+| `HARD_TARGET_BLOCKED` | 403 | `url` is on a domain blocked during beta (see [Tiers](tiers.md#blocked-domains-beta)). Nothing was fetched or charged |
 | `DISCOVER_PROBE_BLOCKED` | 422 | Target returned 403/429 to the probe. Try `hints.needs_js=true` |
 | `DISCOVER_PROBE_FAILED` | 502 | Could not fetch the page (network error, empty page, failed browser upgrade) |
 | `DISCOVER_NO_STRUCTURE` | 422 | Selectors matched zero items. Try a more specific intent |
