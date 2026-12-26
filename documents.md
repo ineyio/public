@@ -605,10 +605,35 @@ see it and you don't pay differently for it. Which aliases exist is a property
 of the deployment; naming one that isn't there gets
 `400 UNKNOWN_LADDER`, and the message lists what is available.
 
+### `only_dead_of` — read again only what died
+
+A `partial` run leaves some chunks `dead`. Name that run, and the new one covers
+those chunks and nothing else:
+
+```json
+{
+  "prompt_template": "…{{chunk}}…",
+  "only_dead_of": "pjob_5c2a9f1e7b3d0a48",
+  "policy": {"ladder": ["standard"]}
+}
+```
+
+It is a **new run**: its own `job_id`, reservation and bill, with the prompt,
+schema and ladder of this request, not of the earlier one. The earlier run does
+not change. `chunk_idx` keeps the original numbering and `total_chunks` is the
+size of the subset, so you merge the two result sets by `chunk_idx`.
+
+Leave the field out to run over the whole document. Sent as `""` or `null` it is
+`400 INVALID_REQUEST`, never a full run.
+
+Chunks still `dead` afterwards are the `only_dead_of` of the next run: name the
+newer job. Naming the same job twice with a new `Idempotency-Key` runs, and
+bills, the same chunks again.
+
 ### Idempotency
 
 Send `Idempotency-Key`. Replaying the same key with the **same** prompt, schema,
-ladder and `max_attempts` returns the original run. Replaying it with anything
+ladder, `max_attempts` and `only_dead_of` returns the original run. Replaying it with anything
 different is `409 IDEMPOTENCY_CONFLICT` — never a silent replay of the earlier
 run and never a second charge.
 
@@ -618,6 +643,9 @@ run and never a second charge.
 |---|---|---|
 | 409 | `DOCUMENT_NOT_READY` | The corpus isn't built yet. Poll the extract job. The request is fine; the state isn't — wait rather than change anything |
 | 409 | `EMPTY_CORPUS` | Every chunk died. There is nothing to run over, and accepting it would reserve credits for no work |
+| 404 | `JOB_NOT_FOUND` | `only_dead_of` names no process job of yours over this document |
+| 409 | `JOB_NOT_FINISHED` | The job in `only_dead_of` is still running. Poll it until `done` or `partial` |
+| 409 | `NO_DEAD_CHUNKS` | The job in `only_dead_of` left no dead chunks. Nothing to run, nothing reserved |
 | 503 | `PROCESS_NOT_CONFIGURED` | This deployment has no LLM ladder wired, or process isn't priced here. Nothing about your request is wrong |
 
 ---
